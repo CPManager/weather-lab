@@ -1,0 +1,10 @@
+# Oracle VM의 ~/money_check/docker-compose.override.yml 에 배치하여 사용합니다.
+# 원본 docker-compose.yml을 수정하지 않으므로 `git pull` 시 충돌이 나지 않습니다.
+services:
+  caddy:
+    environment:
+      WEATHER_DOMAIN: ${WEATHER_DOMAIN:?WEATHER_DOMAIN을 .env 파일에 설정해 주세요}
+    volumes:
+      - ./Caddyfile.multi:/etc/caddy/Caddyfile:ro
+      - ./caddy_sites:/etc/caddy/sites:ro
+      - /home/ubuntu/weather-lab:/srv/weather:ro

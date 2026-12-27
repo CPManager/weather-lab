@@ -1,0 +1,18 @@
+# money_check 원본 Caddyfile을 수정하지 않고 멀티 사이트(import)를 활성화하는 래퍼
+{$MOA_DOMAIN} {
+  encode zstd gzip
+
+  reverse_proxy moa:4000 {
+    flush_interval -1
+  }
+
+  header {
+    X-Content-Type-Options "nosniff"
+    X-Frame-Options "DENY"
+    Referrer-Policy "strict-origin-when-cross-origin"
+    Strict-Transport-Security "max-age=31536000; includeSubDomains"
+    -Server
+  }
+}
+
+import /etc/caddy/sites/*.caddy
