@@ -56,11 +56,13 @@ cp ~/weather-lab/deploy/docker-compose.override.yml ./docker-compose.override.ym
 cp ~/weather-lab/deploy/Caddyfile.multi ./Caddyfile.multi
 cp ~/weather-lab/deploy/weather.caddy ./caddy_sites/weather.caddy
 
-# 3) .env에 WEATHER_DOMAIN 추가
+# 3) .env에 WEATHER_DOMAIN 및 (선택) KMA_API_KEY 추가
 echo "WEATHER_DOMAIN=my-weather.duckdns.org" >> .env
+# 기상청 공공데이터포털 인증키 발급 후 아래 줄 추가 (GitHub에 절대 커밋 금지)
+# echo "KMA_API_KEY=여기에_인증키_입력" >> .env
 
-# 4) Caddy 설정 문법 검사 & 적용
-docker compose up -d caddy
+# 4) weather-kma-proxy 빌드 및 Caddy 설정 적용
+docker compose up -d --build weather-kma-proxy caddy
 docker exec moa-caddy caddy validate --config /etc/caddy/Caddyfile
 ```
 

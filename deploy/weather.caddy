@@ -1,12 +1,18 @@
 # Weather Lab 전용 Caddy 사이트 블록
-# - reverse_proxy 없음: 외부 트래픽이 moa:4000 등 다른 컨테이너로 넘어갈 수 없음
-# - GET/HEAD 메서드 및 허용된 정적 파일만 응답 (숨김 파일, .git, deploy/, /api/* 모두 404 차단)
+# - moa:4000 등 가계부 컨테이너로의 reverse_proxy 절대 없음
+# - /api/kma 경로만 격리된 초경량 weather-kma-proxy:5000으로 전달 (API 키 보호)
+# - 그 외 모든 /api/*, 숨김 파일, .git, .env, deploy/ 등은 404 차단
 {$WEATHER_DOMAIN} {
   encode zstd gzip
 
   # 허용되지 않은 HTTP 메서드 차단
   @notAllowedMethod not method GET HEAD
   respond @notAllowedMethod "Method Not Allowed" 405
+
+  # 기상청(KMA) API 키 은닉 프록시 (읽기 전용 GET/HEAD만 허용)
+  handle /api/kma {
+    reverse_proxy weather-kma-proxy:5000
+  }
 
   # 명시적 정적 파일 화이트리스트 (그 외 경로는 전부 404)
   @allowedStatic path / /index.html /styles.css /app.js /manifest.json /sw.js /icons/icon.svg /icons/icon-192.png /icons/icon-512.png

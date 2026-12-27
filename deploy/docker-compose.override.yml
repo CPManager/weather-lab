@@ -1,6 +1,27 @@
 # Oracle VM의 ~/money_check/docker-compose.override.yml 에 배치하여 사용합니다.
 # 원본 docker-compose.yml을 수정하지 않으므로 `git pull` 시 충돌이 나지 않습니다.
+# - weather-kma-proxy는 외부 포트 개방 없이 내부 네트워크(5000)에만 존재하며 moa DB/시크릿에 접근 불가
 services:
+  weather-kma-proxy:
+    build: /home/ubuntu/weather-lab/deploy/kma-proxy
+    image: weather-kma-proxy:local
+    container_name: weather-kma-proxy
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    expose:
+      - "5000"
+    environment:
+      PORT: "5000"
+      TZ: Asia/Seoul
+      KMA_API_KEY: ${KMA_API_KEY:-}
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
   caddy:
     environment:
       WEATHER_DOMAIN: ${WEATHER_DOMAIN:?WEATHER_DOMAIN을 .env 파일에 설정해 주세요}
@@ -8,3 +29,5 @@ services:
       - ./Caddyfile.multi:/etc/caddy/Caddyfile:ro
       - ./caddy_sites:/etc/caddy/sites:ro
       - /home/ubuntu/weather-lab:/srv/weather:ro
+    depends_on:
+      - weather-kma-proxy

@@ -197,6 +197,35 @@
         </article>
       </section>
 
+      <!-- Multi-Model Ensemble & KMA Comparison -->
+      <section class="card glass span-2 ensemble-card">
+        <div class="section-head">
+          <div>
+            <h3>멀티 모델 앙상블 · 기상청(KMA) 비교</h3>
+            <p class="muted small" id="ensembleSubtitle">ECMWF · GFS · JMA · ICON 가중 병합 + 기온 보정 적설량(SLR)</p>
+          </div>
+          <div class="controls-inline">
+            <span id="kmaStatusBadge" class="status-badge">확인 중</span>
+            <div class="seg-group model-tabs" role="tablist" aria-label="예보 모델 선택">
+              <button type="button" class="seg-btn active" data-model="ensemble">앙상블</button>
+              <button type="button" class="seg-btn" data-model="kma">기상청</button>
+              <button type="button" class="seg-btn" data-model="ecmwf_ifs025">ECMWF</button>
+              <button type="button" class="seg-btn" data-model="gfs_seamless">GFS</button>
+              <button type="button" class="seg-btn" data-model="jma_seamless">JMA</button>
+              <button type="button" class="seg-btn" data-model="icon_seamless">ICON</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="ensemble-summary" id="ensembleSummary">
+          <div class="ens-pill"><span>강수/눈 합의도</span><strong id="ensConsensus">--</strong></div>
+          <div class="ens-pill"><span>24시간 강수 범위</span><strong id="ensPrecipRange">--</strong></div>
+          <div class="ens-pill"><span>24시간 적설 (기본 → SLR 보정)</span><strong id="ensSnowRange">--</strong></div>
+        </div>
+
+        <div class="model-cards-grid" id="modelCardsGrid"></div>
+      </section>
+
       <!-- Hourly Forecast Chart (24h / 48h) -->
       <section class="card glass span-2 chart-card">
         <div class="section-head">

@@ -46,6 +46,13 @@ const STORAGE_KEYS = {
   active: 'weather_lab_active_v1',
 };
 
+const OM_MODELS = [
+  { id: 'ecmwf_ifs025', label: 'ECMWF', desc: '유럽 중기예보센터', weight: 0.35, weightWithKma: 0.20 },
+  { id: 'gfs_seamless', label: 'GFS', desc: '미국 NOAA', weight: 0.30, weightWithKma: 0.15 },
+  { id: 'jma_seamless', label: 'JMA', desc: '일본 기상청', weight: 0.20, weightWithKma: 0.12 },
+  { id: 'icon_seamless', label: 'ICON', desc: '독일 기상청', weight: 0.15, weightWithKma: 0.08 },
+];
+
 const state = {
   activeCity: null,
   watchlist: [],
@@ -54,6 +61,9 @@ const state = {
   dayRange: 7,
   chartMode: 'temp',
   basemap: 'dark',
+  activeModel: 'ensemble',
+  rawForecast: null,
+  kmaData: null,
   forecast: null,
   airQuality: null,
   watchlistSummary: new Map(),
@@ -189,6 +199,7 @@ async function fetchForecast(lat, lon) {
     longitude: lon,
     timezone: 'auto',
     forecast_days: 14,
+    models: OM_MODELS.map((m) => m.id).join(','),
     current: [
       'temperature_2m', 'relative_humidity_2m', 'apparent_temperature', 'is_day',
       'precipitation', 'rain', 'showers', 'snowfall', 'weather_code',
@@ -213,6 +224,415 @@ async function fetchForecast(lat, lon) {
   const res = await fetch(`https://api.open-meteo.com/v1/forecast?${params}`);
   if (!res.ok) throw new Error(`날씨 API 응답 오류 (${res.status})`);
   return res.json();
+}
+
+async function fetchKma(lat, lon) {
+  if (location.protocol !== 'https:' && location.protocol !== 'http:') {
+    return { status: 'offline_file' };
+  }
+  try {
+    const res = await fetch(`/api/kma?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`);
+    if (!res.ok) return { status: 'unavailable' };
+    return await res.json();
+  } catch {
+    return { status: 'unavailable' };
+  }
+}
+
+/* ========================= Multi-Model Ensemble & SLR ========================= */
+
+function slrFactor(tempC) {
+  if (tempC == null || Number.isNaN(tempC)) return 1.0;
+  if (tempC > 1.5) return 0.5;
+  if (tempC > 0) return 0.7;
+  if (tempC > -2) return 0.9;
+  if (tempC > -5) return 1.2;
+  if (tempC > -10) return 1.5;
+  return 1.8;
+}
+
+function estimateSlrSnow(precipMm, modelSnowCm, tempC) {
+  const p = Number(precipMm ?? 0);
+  const s = Number(modelSnowCm ?? 0);
+  if (s <= 0 && (p <= 0 || tempC == null || tempC > 1.0)) return 0;
+  if (tempC != null && tempC <= 1.5 && p > 0) {
+    return Math.max(s, +(p * slrFactor(tempC)).toFixed(2));
+  }
+  return +s.toFixed(2);
+}
+
+function kmaPtySkyToWmo(sky, pty) {
+  if (pty === 3 || pty === 7) return 73;
+  if (pty === 2 || pty === 6) return 66;
+  if (pty === 1 || pty === 5) return 61;
+  if (sky === 4) return 3;
+  if (sky === 3) return 2;
+  return 0;
+}
+
+function isKmaActive() {
+  return state.kmaData?.status === 'ok' && Array.isArray(state.kmaData.hourly) && state.kmaData.hourly.length > 0;
+}
+
+function getModelArray(section, field, modelId) {
+  if (!section) return [];
+  return section[`${field}_${modelId}`] || section[field] || [];
+}
+
+function buildKmaHourlyIndex() {
+  const map = new Map();
+  if (!isKmaActive()) return map;
+  for (const row of state.kmaData.hourly) {
+    if (row.time) map.set(row.time.slice(0, 13), row);
+  }
+  return map;
+}
+
+function weightedAvg(entries) {
+  let num = 0;
+  let den = 0;
+  for (const { val, w } of entries) {
+    if (val != null && !Number.isNaN(val) && w > 0) {
+      num += val * w;
+      den += w;
+    }
+  }
+  return den > 0 ? num / den : null;
+}
+
+function buildForecastView() {
+  const raw = state.rawForecast;
+  if (!raw) return null;
+
+  const mode = state.activeModel;
+  const kmaOk = isKmaActive();
+  const effectiveMode = (mode === 'kma' && !kmaOk) ? 'ensemble' : mode;
+  const kmaMap = buildKmaHourlyIndex();
+
+  const hTimes = raw.hourly.time;
+  const hLen = hTimes.length;
+  const dTimes = raw.daily.time;
+  const dLen = dTimes.length;
+
+  const pickHourlyVal = (field, i, { isSnow = false, isWindMsToKmh = false } = {}) => {
+    const tKey = hTimes[i].slice(0, 13);
+    const kRow = kmaMap.get(tKey);
+    const kVal = (key) => {
+      if (!kRow || kRow[key] == null) return null;
+      return isWindMsToKmh ? kRow[key] * 3.6 : kRow[key];
+    };
+
+    if (effectiveMode === 'kma') {
+      if (field === 'temperature_2m') return kVal('temperature') ?? weightedOm(field, i);
+      if (field === 'relative_humidity_2m') return kVal('humidity') ?? weightedOm(field, i);
+      if (field === 'precipitation_probability') return kVal('precipitation_probability') ?? weightedOm(field, i);
+      if (field === 'precipitation') return kVal('precipitation') ?? weightedOm(field, i);
+      if (field === 'snowfall') return kVal('snowfall') ?? weightedOm(field, i);
+      if (field === 'wind_speed_10m') return kVal('wind_speed_ms') ?? weightedOm(field, i);
+      if (field === 'wind_direction_10m') return kVal('wind_direction') ?? weightedOm(field, i);
+      if (field === 'weather_code') {
+        return (kRow && (kRow.sky != null || kRow.pty != null)) ? kmaPtySkyToWmo(kRow.sky, kRow.pty) : weightedOm(field, i, true);
+      }
+      return weightedOm(field, i);
+    }
+
+    if (effectiveMode !== 'ensemble') {
+      const arr = getModelArray(raw.hourly, field, effectiveMode);
+      return arr[i] ?? getModelArray(raw.hourly, field, 'ecmwf_ifs025')[i] ?? null;
+    }
+
+    const entries = [];
+    if (kmaOk && kRow) {
+      const kw = 0.45;
+      if (field === 'temperature_2m' && kRow.temperature != null) entries.push({ val: kRow.temperature, w: kw });
+      else if (field === 'relative_humidity_2m' && kRow.humidity != null) entries.push({ val: kRow.humidity, w: kw });
+      else if (field === 'precipitation_probability' && kRow.precipitation_probability != null) entries.push({ val: kRow.precipitation_probability, w: kw });
+      else if (field === 'precipitation' && kRow.precipitation != null) entries.push({ val: kRow.precipitation, w: kw });
+      else if (field === 'snowfall' && kRow.snowfall != null) entries.push({ val: kRow.snowfall, w: kw });
+      else if (field === 'wind_speed_10m' && kRow.wind_speed_ms != null) entries.push({ val: kRow.wind_speed_ms * 3.6, w: kw });
+    }
+    for (const m of OM_MODELS) {
+      const v = getModelArray(raw.hourly, field, m.id)[i];
+      if (v != null) entries.push({ val: v, w: kmaOk ? m.weightWithKma : m.weight });
+    }
+    const avg = weightedAvg(entries);
+    if (isSnow && avg != null) return +avg.toFixed(2);
+    return avg;
+  };
+
+  const weightedOm = (field, i, pickFirst = false) => {
+    if (pickFirst) {
+      for (const m of OM_MODELS) {
+        const v = getModelArray(raw.hourly, field, m.id)[i];
+        if (v != null) return v;
+      }
+      return null;
+    }
+    const entries = OM_MODELS
+      .map((m) => ({ val: getModelArray(raw.hourly, field, m.id)[i], w: m.weight }))
+      .filter((e) => e.val != null);
+    return weightedAvg(entries);
+  };
+
+  const hourly = {
+    time: hTimes,
+    is_day: getModelArray(raw.hourly, 'is_day', 'ecmwf_ifs025').length
+      ? getModelArray(raw.hourly, 'is_day', 'ecmwf_ifs025')
+      : hTimes.map((_, i) => raw.current.is_day),
+    temperature_2m: [],
+    relative_humidity_2m: [],
+    dew_point_2m: [],
+    apparent_temperature: [],
+    precipitation_probability: [],
+    precipitation: [],
+    snowfall: [],
+    snowfall_slr: [],
+    snow_depth: [],
+    weather_code: [],
+    pressure_msl: [],
+    cloud_cover: [],
+    visibility: [],
+    wind_speed_10m: [],
+    wind_direction_10m: [],
+    wind_gusts_10m: [],
+    uv_index: [],
+  };
+
+  for (let i = 0; i < hLen; i++) {
+    const t = pickHourlyVal('temperature_2m', i);
+    const p = pickHourlyVal('precipitation', i);
+    const s = pickHourlyVal('snowfall', i, { isSnow: true });
+    hourly.temperature_2m.push(t);
+    hourly.relative_humidity_2m.push(pickHourlyVal('relative_humidity_2m', i));
+    hourly.dew_point_2m.push(pickHourlyVal('dew_point_2m', i));
+    hourly.apparent_temperature.push(pickHourlyVal('apparent_temperature', i));
+    hourly.precipitation_probability.push(Math.round(pickHourlyVal('precipitation_probability', i) ?? 0));
+    hourly.precipitation.push(p != null ? +p.toFixed(2) : 0);
+    hourly.snowfall.push(s != null ? +s.toFixed(2) : 0);
+    hourly.snowfall_slr.push(effectiveMode === 'kma' ? (s != null ? +s.toFixed(2) : 0) : estimateSlrSnow(p, s, t));
+    hourly.snow_depth.push(weightedOm('snow_depth', i));
+    hourly.weather_code.push(effectiveMode === 'ensemble'
+      ? (weightedOm('weather_code', i, true) ?? raw.current.weather_code)
+      : (pickHourlyVal('weather_code', i) ?? raw.current.weather_code));
+    hourly.pressure_msl.push(weightedOm('pressure_msl', i));
+    hourly.cloud_cover.push(weightedOm('cloud_cover', i));
+    hourly.visibility.push(weightedOm('visibility', i));
+    hourly.wind_speed_10m.push(pickHourlyVal('wind_speed_10m', i, { isWindMsToKmh: true }));
+    hourly.wind_direction_10m.push(weightedOm('wind_direction_10m', i));
+    hourly.wind_gusts_10m.push(weightedOm('wind_gusts_10m', i));
+    hourly.uv_index.push(weightedOm('uv_index', i) ?? 0);
+  }
+
+  const pickDaily = (field, i) => {
+    if (effectiveMode !== 'ensemble' && effectiveMode !== 'kma') {
+      return getModelArray(raw.daily, field, effectiveMode)[i] ?? getModelArray(raw.daily, field, 'ecmwf_ifs025')[i] ?? null;
+    }
+    const entries = OM_MODELS
+      .map((m) => ({ val: getModelArray(raw.daily, field, m.id)[i], w: m.weight }))
+      .filter((e) => e.val != null);
+    return weightedAvg(entries);
+  };
+
+  const daily = {
+    time: dTimes,
+    weather_code: dTimes.map((_, i) => (effectiveMode !== 'ensemble' && effectiveMode !== 'kma'
+      ? getModelArray(raw.daily, 'weather_code', effectiveMode)[i]
+      : getModelArray(raw.daily, 'weather_code', 'ecmwf_ifs025')[i]) ?? 0),
+    temperature_2m_max: dTimes.map((_, i) => pickDaily('temperature_2m_max', i)),
+    temperature_2m_min: dTimes.map((_, i) => pickDaily('temperature_2m_min', i)),
+    apparent_temperature_max: dTimes.map((_, i) => pickDaily('apparent_temperature_max', i)),
+    apparent_temperature_min: dTimes.map((_, i) => pickDaily('apparent_temperature_min', i)),
+    sunrise: getModelArray(raw.daily, 'sunrise', 'ecmwf_ifs025'),
+    sunset: getModelArray(raw.daily, 'sunset', 'ecmwf_ifs025'),
+    uv_index_max: dTimes.map((_, i) => pickDaily('uv_index_max', i)),
+    precipitation_sum: dTimes.map((_, i) => pickDaily('precipitation_sum', i) ?? 0),
+    snowfall_sum: dTimes.map((_, i) => pickDaily('snowfall_sum', i) ?? 0),
+    precipitation_probability_max: dTimes.map((_, i) => Math.round(pickDaily('precipitation_probability_max', i) ?? 0)),
+    wind_speed_10m_max: dTimes.map((_, i) => pickDaily('wind_speed_10m_max', i)),
+    wind_gusts_10m_max: dTimes.map((_, i) => pickDaily('wind_gusts_10m_max', i)),
+  };
+
+  const hIdx = findCurrentHourIndex(hTimes, raw.current.time);
+  const current = { ...raw.current };
+  if (effectiveMode === 'kma' && kmaOk && state.kmaData.current) {
+    const kc = state.kmaData.current;
+    if (kc.temperature != null) current.temperature_2m = kc.temperature;
+    if (kc.humidity != null) current.relative_humidity_2m = kc.humidity;
+    if (kc.precipitation != null) current.precipitation = kc.precipitation;
+    if (kc.wind_speed_ms != null) current.wind_speed_10m = kc.wind_speed_ms * 3.6;
+    if (kc.wind_direction != null) current.wind_direction_10m = kc.wind_direction;
+  } else if (effectiveMode === 'ensemble' && kmaOk && state.kmaData.current) {
+    const kc = state.kmaData.current;
+    if (kc.temperature != null) current.temperature_2m = +(kc.temperature * 0.55 + current.temperature_2m * 0.45).toFixed(1);
+    if (kc.humidity != null) current.relative_humidity_2m = Math.round(kc.humidity * 0.55 + current.relative_humidity_2m * 0.45);
+    if (kc.precipitation != null && kc.precipitation > current.precipitation) current.precipitation = kc.precipitation;
+  } else if (effectiveMode !== 'ensemble') {
+    if (hourly.temperature_2m[hIdx] != null) current.temperature_2m = hourly.temperature_2m[hIdx];
+    if (hourly.precipitation[hIdx] != null) current.precipitation = hourly.precipitation[hIdx];
+    if (hourly.snowfall[hIdx] != null) current.snowfall = hourly.snowfall[hIdx];
+    if (hourly.relative_humidity_2m[hIdx] != null) current.relative_humidity_2m = hourly.relative_humidity_2m[hIdx];
+    if (hourly.wind_speed_10m[hIdx] != null) current.wind_speed_10m = hourly.wind_speed_10m[hIdx];
+  }
+
+  return { timezone: raw.timezone, current, hourly, daily, _mode: effectiveMode };
+}
+
+function renderEnsemblePanel() {
+  const raw = state.rawForecast;
+  if (!raw) return;
+
+  const kmaOk = isKmaActive();
+  const badge = $('kmaStatusBadge');
+  const kmaBtn = document.querySelector('[data-model="kma"]');
+  if (kmaBtn) kmaBtn.disabled = !kmaOk;
+
+  if (kmaOk) {
+    badge.textContent = '기상청 + 4모델 연동 중';
+    badge.style.background = 'rgba(52, 211, 153, 0.2)';
+    badge.style.color = '#34d399';
+    badge.style.border = '1px solid rgba(52, 211, 153, 0.45)';
+    $('ensembleSubtitle').textContent = `기상청 실황/단기(45%) · ECMWF(20%) · GFS(15%) · JMA(12%) · ICON(8%) 가중 병합`;
+  } else if (state.kmaData?.status === 'out_of_korea') {
+    badge.textContent = '해외 지역 (4모델 앙상블)';
+    badge.style.background = 'rgba(56, 189, 248, 0.18)';
+    badge.style.color = '#7dd3fc';
+    badge.style.border = '1px solid rgba(56, 189, 248, 0.4)';
+    $('ensembleSubtitle').textContent = 'ECMWF(35%) · GFS(30%) · JMA(20%) · ICON(15%) 가중 병합 + SLR 적설 보정';
+  } else if (state.kmaData?.status === 'no_key') {
+    badge.textContent = '기상청 키 미설정 · 4모델 활성';
+    badge.style.background = 'rgba(250, 204, 21, 0.18)';
+    badge.style.color = '#facc15';
+    badge.style.border = '1px solid rgba(250, 204, 21, 0.45)';
+    $('ensembleSubtitle').textContent = 'ECMWF(35%) · GFS(30%) · JMA(20%) · ICON(15%) 가중 병합 · KMA_API_KEY 등록 시 기상청 자동 결합';
+  } else {
+    badge.textContent = '4모델 앙상블 활성';
+    badge.style.background = 'rgba(56, 189, 248, 0.18)';
+    badge.style.color = '#7dd3fc';
+    badge.style.border = '1px solid rgba(56, 189, 248, 0.4)';
+    $('ensembleSubtitle').textContent = 'ECMWF(35%) · GFS(30%) · JMA(20%) · ICON(15%) 가중 병합 + SLR 적설 보정';
+  }
+
+  document.querySelectorAll('[data-model]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.model === (state.activeModel === 'kma' && !kmaOk ? 'ensemble' : state.activeModel));
+  });
+
+  const hTimes = raw.hourly.time;
+  const start = findCurrentHourIndex(hTimes, raw.current.time);
+  const end = Math.min(start + 24, hTimes.length);
+  const kmaMap = buildKmaHourlyIndex();
+
+  const stats = [];
+  if (kmaOk) {
+    let pSum = 0; let sSum = 0;
+    for (let i = start; i < end; i++) {
+      const r = kmaMap.get(hTimes[i].slice(0, 13));
+      if (r) {
+        pSum += r.precipitation ?? 0;
+        sSum += r.snowfall ?? 0;
+      }
+    }
+    stats.push({
+      id: 'kma', label: '기상청 (KMA)', weight: '45%', active: true,
+      temp: state.kmaData.current?.temperature ?? kmaMap.get(hTimes[start].slice(0, 13))?.temperature,
+      precip24: pSum, snow24: sSum, snowSlr24: sSum,
+      note: '실황/동네 신적설',
+    });
+  } else {
+    stats.push({
+      id: 'kma', label: '기상청 (KMA)', weight: '대기', active: false,
+      temp: null, precip24: 0, snow24: 0, snowSlr24: 0,
+      note: state.kmaData?.status === 'out_of_korea' ? '한국 외 지역' : 'API 키 등록 대기',
+    });
+  }
+
+  let wetModels = 0;
+  let totalModels = 0;
+  const pTotals = [];
+  const sTotals = [];
+  const slrTotals = [];
+
+  for (const m of OM_MODELS) {
+    const tArr = getModelArray(raw.hourly, 'temperature_2m', m.id);
+    const pArr = getModelArray(raw.hourly, 'precipitation', m.id);
+    const sArr = getModelArray(raw.hourly, 'snowfall', m.id);
+    let pSum = 0; let sSum = 0; let slrSum = 0; let hasAny = false;
+    for (let i = start; i < end; i++) {
+      if (tArr[i] != null) hasAny = true;
+      const p = pArr[i] ?? 0;
+      const s = sArr[i] ?? 0;
+      pSum += p;
+      sSum += s;
+      slrSum += estimateSlrSnow(p, s, tArr[i]);
+    }
+    if (hasAny) {
+      totalModels++;
+      if (pSum >= 0.2 || sSum >= 0.1) wetModels++;
+      pTotals.push(pSum);
+      sTotals.push(sSum);
+      slrTotals.push(slrSum);
+    }
+    stats.push({
+      id: m.id,
+      label: m.label,
+      weight: `${Math.round((kmaOk ? m.weightWithKma : m.weight) * 100)}%`,
+      active: hasAny,
+      temp: tArr[start],
+      precip24: pSum,
+      snow24: sSum,
+      snowSlr24: slrSum,
+      note: m.desc,
+    });
+  }
+
+  if (kmaOk) {
+    const ks = stats[0];
+    totalModels++;
+    if (ks.precip24 >= 0.2 || ks.snow24 >= 0.1) wetModels++;
+    pTotals.push(ks.precip24);
+    sTotals.push(ks.snow24);
+    slrTotals.push(ks.snowSlr24);
+  }
+
+  $('ensConsensus').textContent = totalModels ? `${totalModels}개 중 ${wetModels}개 강수·눈 예상` : '--';
+  $('ensPrecipRange').textContent = pTotals.length
+    ? `${Math.min(...pTotals).toFixed(1)} ~ ${Math.max(...pTotals).toFixed(1)} mm`
+    : '--';
+  $('ensSnowRange').textContent = sTotals.length
+    ? `${Math.min(...sTotals).toFixed(1)}~${Math.max(...sTotals).toFixed(1)}cm → ${Math.min(...slrTotals).toFixed(1)}~${Math.max(...slrTotals).toFixed(1)}cm`
+    : '--';
+
+  const activeMode = state.activeModel === 'kma' && !kmaOk ? 'ensemble' : state.activeModel;
+  $('modelCardsGrid').innerHTML = stats.map((st) => `
+    <div class="model-tile ${st.active ? '' : 'inactive'} ${activeMode === st.id ? 'active' : ''}" data-tile-model="${st.id}">
+      <div class="model-tile-head">
+        <span class="model-name">${st.label}</span>
+        <span class="model-weight">${st.weight}</span>
+      </div>
+      <div class="model-temp">${st.active && st.temp != null ? fmtTemp(st.temp) : '--°'}</div>
+      <div class="model-meta">${st.note}</div>
+      ${st.active ? `
+        <div class="model-meta">24h 강수 <strong>${st.precip24.toFixed(1)}mm</strong></div>
+        <div class="model-meta">적설 ${st.snow24.toFixed(1)}cm · <span class="model-slr">SLR ${st.snowSlr24.toFixed(1)}cm</span></div>
+      ` : ''}
+    </div>
+  `).join('');
+
+  $('modelCardsGrid').querySelectorAll('[data-tile-model]').forEach((tile) => {
+    tile.addEventListener('click', () => {
+      const mId = tile.dataset.tileModel;
+      if (mId === 'kma' && !kmaOk) return;
+      state.activeModel = state.activeModel === mId ? 'ensemble' : mId;
+      applyActiveModel();
+    });
+  });
+}
+
+function applyActiveModel() {
+  state.forecast = buildForecastView();
+  renderEnsemblePanel();
+  renderHeroAndMetrics();
+  renderHourlyChart();
+  renderDaily();
 }
 
 async function fetchAirQuality(lat, lon) {
@@ -583,7 +1003,7 @@ function renderHourlyChart() {
     appArr.push(rawTemp(h.apparent_temperature[i]));
     popArr.push(h.precipitation_probability[i] ?? 0);
     precipArr.push(h.precipitation?.[i] != null ? +h.precipitation[i].toFixed(1) : 0);
-    snowArr.push(h.snowfall?.[i] != null ? +h.snowfall[i].toFixed(1) : 0);
+    snowArr.push(h.snowfall_slr?.[i] != null ? +h.snowfall_slr[i].toFixed(1) : (h.snowfall?.[i] != null ? +h.snowfall[i].toFixed(1) : 0));
     windArr.push(rawWind(h.wind_speed_10m[i]));
     gustArr.push(rawWind(h.wind_gusts_10m[i]));
     humArr.push(h.relative_humidity_2m[i] ?? 0);
@@ -791,7 +1211,7 @@ function renderHourlyChart() {
               const v = ctx.parsed.y;
               if (v == null) return `${lbl}: --`;
               if (lbl.includes('강수량')) return `${lbl}: ${v.toFixed(1)} mm`;
-              if (lbl.includes('적설량')) return `${lbl}: ${v.toFixed(1)} cm`;
+              if (lbl.includes('적설량')) return `${lbl}: ${v.toFixed(1)} cm${state.forecast?._mode === 'kma' ? ' (기상청)' : ' (SLR 보정)'}`;
               if (lbl.includes('강수확률')) return `${lbl}: ${Math.round(v)}%`;
               return `${lbl}: ${v}`;
             },
@@ -809,9 +1229,10 @@ function renderHourlyChart() {
     const wmo = getWMO(h.weather_code[i], h.is_day[i]);
     const pop = h.precipitation_probability[i] ?? 0;
     const mm = h.precipitation?.[i] ?? 0;
-    const snow = h.snowfall?.[i] ?? 0;
+    const snowRaw = h.snowfall?.[i] ?? 0;
+    const snow = h.snowfall_slr?.[i] ?? snowRaw;
     stripHtml.push(`
-      <div class="hour-pill ${i === start ? 'now' : ''}" title="${wmo.text} · 강수확률 ${pop}% · 예상 강수량 ${mm.toFixed(1)}mm${snow > 0 ? ` · 예상 적설량 ${snow.toFixed(1)}cm` : ''}">
+      <div class="hour-pill ${i === start ? 'now' : ''}" title="${wmo.text} · 강수확률 ${pop}% · 예상 강수량 ${mm.toFixed(1)}mm${snow > 0 ? ` · 예상 적설량 ${snow.toFixed(1)}cm (모델 기본 ${snowRaw.toFixed(1)}cm)` : ''}">
         <span class="h-time">${i === start ? '지금' : tStr.slice(11, 16)}</span>
         <span class="h-ico">${wmo.icon}</span>
         <span class="h-temp">${fmtTemp(h.temperature_2m[i])}</span>
@@ -1284,16 +1705,19 @@ async function refreshActiveCity() {
   showBanner('');
   const { latitude, longitude } = state.activeCity;
   try {
-    const [fc, aq] = await Promise.all([
+    const [fcRes, aqRes, kmaRes] = await Promise.allSettled([
       fetchForecast(latitude, longitude),
       fetchAirQuality(latitude, longitude),
+      fetchKma(latitude, longitude),
     ]);
-    state.forecast = fc;
-    state.airQuality = aq;
-    renderHeroAndMetrics();
-    renderHourlyChart();
-    renderDaily();
-    renderAirQuality();
+    if (fcRes.status !== 'fulfilled') {
+      throw fcRes.reason || new Error('날씨 API 응답 오류');
+    }
+    state.rawForecast = fcRes.value;
+    state.kmaData = kmaRes.status === 'fulfilled' ? kmaRes.value : { status: 'unavailable' };
+    state.airQuality = aqRes.status === 'fulfilled' ? aqRes.value : null;
+    applyActiveModel();
+    if (state.airQuality) renderAirQuality();
   } catch (err) {
     showBanner(`데이터를 불러오는 중 오류가 발생했습니다: ${err.message}`);
   }
@@ -1424,6 +1848,7 @@ function bindEvents() {
       document.querySelectorAll('[data-temp-unit]').forEach((b) => b.classList.toggle('active', b === btn));
       saveStorage();
       renderHeroAndMetrics();
+      renderEnsemblePanel();
       renderHourlyChart();
       renderDaily();
       renderWatchlistChips();
@@ -1438,6 +1863,7 @@ function bindEvents() {
       document.querySelectorAll('[data-wind-unit]').forEach((b) => b.classList.toggle('active', b === btn));
       saveStorage();
       renderHeroAndMetrics();
+      renderEnsemblePanel();
       renderHourlyChart();
       if (!$('compareSection').classList.contains('hidden')) renderCompareTable();
     });
@@ -1503,6 +1929,15 @@ function bindEvents() {
   $('closeCompareBtn').addEventListener('click', () => {
     $('compareSection').classList.add('hidden');
     $('compareToggleBtn').textContent = '📊 지역 비교 열기';
+  });
+
+  // Model selector buttons
+  document.querySelectorAll('[data-model]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (btn.disabled) return;
+      state.activeModel = btn.dataset.model;
+      applyActiveModel();
+    });
   });
 
   // Basemap controls
