@@ -229,17 +229,140 @@ async function fetchAirQuality(lat, lon) {
   return res.json();
 }
 
-async function searchCities(query) {
+const searchCache = new Map();
+let searchAbortController = null;
+
+function isPlaceLikeNominatim(item) {
+  const cat = item.category || '';
+  const type = item.type || '';
+  const addrType = item.addresstype || '';
+  if (cat === 'boundary' && (type === 'administrative' || type === 'legal' || addrType === 'legal' || addrType === 'suburb' || addrType === 'city')) {
+    return true;
+  }
+  if (cat === 'place') {
+    return !['islet', 'island', 'locality'].includes(type);
+  }
+  return ['city', 'town', 'village', 'suburb', 'quarter', 'neighbourhood', 'borough', 'city_district', 'county', 'province', 'state', 'legal'].includes(addrType);
+}
+
+function nominatimScore(item, query) {
+  let score = 0;
+  const name = (item.name || '').trim();
+  const q = query.trim();
+  const addrType = item.addresstype || '';
+  if (name === q) score += 50;
+  else if (name.includes(q)) score += 25;
+  if (['suburb', 'quarter', 'neighbourhood', 'legal'].includes(addrType)) score += 20;
+  else if (['city', 'town', 'village', 'borough', 'city_district'].includes(addrType)) score += 16;
+  else if (['province', 'state', 'county'].includes(addrType)) score += 12;
+  score += Math.min(10, (item.importance || 0) * 10);
+  if (item.address?.country_code === 'kr') score += 8;
+  return score;
+}
+
+function mapNominatimItem(item) {
+  const addr = item.address || {};
+  const rawName = (item.name || '').trim() || addr.suburb || addr.quarter || addr.neighbourhood || addr.city || addr.town || addr.village || item.display_name?.split(',')[0]?.trim() || '';
+  const parts = [];
+  for (const candidate of [addr.province || addr.state, addr.city, addr.borough || addr.city_district || addr.county]) {
+    if (candidate && candidate !== rawName && !parts.includes(candidate)) {
+      parts.push(candidate);
+    }
+  }
+  return {
+    name: rawName,
+    admin1: parts.join(' '),
+    country: addr.country || '',
+    latitude: Number(item.lat),
+    longitude: Number(item.lon),
+    source: 'osm',
+    score: nominatimScore(item, ''),
+  };
+}
+
+async function fetchNominatim(query, signal) {
+  const params = new URLSearchParams({
+    q: query,
+    format: 'jsonv2',
+    addressdetails: '1',
+    'accept-language': 'ko',
+    limit: '10',
+  });
+  const res = await fetch(`https://nominatim.openstreetmap.org/search?${params}`, { signal });
+  if (!res.ok) return [];
+  const raw = await res.json();
+  if (!Array.isArray(raw)) return [];
+  const filtered = raw.filter(isPlaceLikeNominatim);
+  return filtered
+    .map((item) => ({ ...mapNominatimItem(item), score: nominatimScore(item, query) }))
+    .filter((item) => item.name && !Number.isNaN(item.latitude) && !Number.isNaN(item.longitude))
+    .sort((a, b) => b.score - a.score);
+}
+
+async function fetchOpenMeteoGeo(query, signal) {
   const params = new URLSearchParams({
     name: query,
     count: 8,
     language: 'ko',
     format: 'json',
   });
-  const res = await fetch(`https://geocoding-api.open-meteo.com/v1/search?${params}`);
-  if (!res.ok) throw new Error('도시 검색 실패');
+  const res = await fetch(`https://geocoding-api.open-meteo.com/v1/search?${params}`, { signal });
+  if (!res.ok) return [];
   const data = await res.json();
-  return data.results || [];
+  return (data.results || []).map((item) => ({
+    name: item.name,
+    admin1: [item.admin2, item.admin1].filter(Boolean).filter((v) => v !== item.name).join(' '),
+    country: item.country || '',
+    latitude: Number(item.latitude),
+    longitude: Number(item.longitude),
+    source: 'om',
+  }));
+}
+
+function dedupeCities(list) {
+  const out = [];
+  for (const item of list) {
+    const dup = out.some((existing) =>
+      (Math.abs(existing.latitude - item.latitude) < 0.025 && Math.abs(existing.longitude - item.longitude) < 0.025) ||
+      (existing.name === item.name && existing.admin1 === item.admin1 && existing.country === item.country)
+    );
+    if (!dup) out.push(item);
+  }
+  return out.slice(0, 8);
+}
+
+async function searchCities(query) {
+  const key = query.trim().toLowerCase();
+  if (searchCache.has(key)) return searchCache.get(key);
+
+  if (searchAbortController) searchAbortController.abort();
+  searchAbortController = new AbortController();
+  const { signal } = searchAbortController;
+
+  const hasHangul = /[가-힣]/.test(query);
+  let merged = [];
+
+  if (hasHangul) {
+    // 한글(특히 동·읍·면·구 단위)은 Nominatim이 압도적으로 정확하므로 우선 병렬 조회 후 Open-Meteo 도시 결과 병합
+    const [osmRes, omRes] = await Promise.allSettled([
+      fetchNominatim(query, signal),
+      fetchOpenMeteoGeo(query, signal),
+    ]);
+    const osmList = osmRes.status === 'fulfilled' ? osmRes.value : [];
+    const omList = omRes.status === 'fulfilled' ? omRes.value : [];
+    // 한글로 영문 로마자 결과(Ssangmunsa-dong 등)가 섞이는 경우 Nominatim 한글 항목을 앞에 우선 배치
+    merged = dedupeCities([...osmList, ...omList]);
+  } else {
+    const omList = await fetchOpenMeteoGeo(query, signal).catch(() => []);
+    if (omList.length) {
+      merged = dedupeCities(omList);
+    } else {
+      merged = dedupeCities(await fetchNominatim(query, signal).catch(() => []));
+    }
+  }
+
+  searchCache.set(key, merged);
+  return merged;
 }
 
 async function fetchWatchlistSummaries() {
@@ -1184,45 +1307,82 @@ function bindEvents() {
   const searchInput = $('citySearch');
   const resultsEl = $('searchResults');
 
+  let lastSearchItems = [];
+
+  const renderSearchResults = (items) => {
+    lastSearchItems = items;
+    if (!items.length) {
+      resultsEl.innerHTML = '<li class="muted">검색 결과가 없습니다. (예: 쌍문4동, 강남구 역삼동, 서울)</li>';
+    } else {
+      resultsEl.innerHTML = items.map((item, i) => `
+        <li data-idx="${i}">
+          <strong>${item.name}</strong>
+          <span class="search-item-sub">${[item.admin1, item.country].filter(Boolean).join(', ')}</span>
+        </li>
+      `).join('');
+      resultsEl.querySelectorAll('li[data-idx]').forEach((li) => {
+        li.addEventListener('click', () => {
+          const picked = items[Number(li.dataset.idx)];
+          resultsEl.classList.add('hidden');
+          searchInput.value = '';
+          selectCity({
+            name: picked.name,
+            admin1: picked.admin1 || '',
+            country: picked.country || '',
+            latitude: picked.latitude,
+            longitude: picked.longitude,
+          });
+        });
+      });
+    }
+    resultsEl.classList.remove('hidden');
+  };
+
+  const runSearch = async (q) => {
+    try {
+      resultsEl.innerHTML = '<li class="muted">검색 중...</li>';
+      resultsEl.classList.remove('hidden');
+      const items = await searchCities(q);
+      if (searchInput.value.trim() !== q) return;
+      renderSearchResults(items);
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      resultsEl.classList.add('hidden');
+    }
+  };
+
   searchInput.addEventListener('input', () => {
     const q = searchInput.value.trim();
     clearTimeout(searchTimer);
     if (q.length < 2) {
+      lastSearchItems = [];
       resultsEl.classList.add('hidden');
       return;
     }
-    searchTimer = setTimeout(async () => {
-      try {
-        const items = await searchCities(q);
-        if (!items.length) {
-          resultsEl.innerHTML = '<li class="muted">검색 결과가 없습니다.</li>';
-        } else {
-          resultsEl.innerHTML = items.map((item, i) => `
-            <li data-idx="${i}">
-              <strong>${item.name}</strong>
-              <span class="search-item-sub">${[item.admin1, item.country].filter(Boolean).join(', ')}</span>
-            </li>
-          `).join('');
-          resultsEl.querySelectorAll('li[data-idx]').forEach((li) => {
-            li.addEventListener('click', () => {
-              const picked = items[Number(li.dataset.idx)];
-              resultsEl.classList.add('hidden');
-              searchInput.value = '';
-              selectCity({
-                name: picked.name,
-                admin1: picked.admin1 || '',
-                country: picked.country || '',
-                latitude: picked.latitude,
-                longitude: picked.longitude,
-              });
-            });
-          });
-        }
-        resultsEl.classList.remove('hidden');
-      } catch {
-        resultsEl.classList.add('hidden');
-      }
-    }, 300);
+    const delay = /[가-힣]/.test(q) ? 380 : 250;
+    searchTimer = setTimeout(() => runSearch(q), delay);
+  });
+
+  searchInput.addEventListener('keydown', async (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const q = searchInput.value.trim();
+    if (q.length < 2) return;
+    clearTimeout(searchTimer);
+    if (!resultsEl.classList.contains('hidden') && lastSearchItems.length) {
+      const picked = lastSearchItems[0];
+      resultsEl.classList.add('hidden');
+      searchInput.value = '';
+      selectCity({
+        name: picked.name,
+        admin1: picked.admin1 || '',
+        country: picked.country || '',
+        latitude: picked.latitude,
+        longitude: picked.longitude,
+      });
+      return;
+    }
+    await runSearch(q);
   });
 
   document.addEventListener('click', (e) => {
